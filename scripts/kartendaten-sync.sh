@@ -472,12 +472,17 @@ fi
 # diese Dublette bleibt draussen, die alte gute Datei bleibt stehen.
 # Das Format von $BLEIBT: Schluessel, Grund, Pfad - Tabulator-getrennt, fuer den Bericht.
 #
-# BEKANNTE GRENZE (erkannt, bewusst der Handarbeit ueberlassen): Verschiebt upstream eine Datei UND aendert
-# sie zugleich so, dass sie unbaubar wird, ist sie hier nicht wiederherzustellen. Der neue Pfad ist in HEAD
-# unbekannt (also "neu", nicht "alt" - sie wird geloescht und ausgeschlossen), und der alte Pfad ist durch
-# upstream weg. Die Karte, die es vorher gab, fehlt dann nach dem Abgleich; stuende sie nicht mehr in <ref>
-# (anderer Name), waere sie "von upstream entfernt", sonst scheitert die Gegenprobe laut (Schritt 4) mit
-# Ruecknahme. Das ist richtig so: von Hand entscheiden, welche Fassung gelten soll.
+# VERSCHOBEN UND UNBAUBAR: Verschiebt upstream eine Datei UND aendert sie zugleich so, dass sie unbaubar wird
+# (typisch: eine Karte wandert aus cardsfolder/upcoming/ in ihren Buchstabenordner, und upstream stellt sie
+# dabei auf einen Effekt-Typ um, den unsere Forge-Fassung nicht kennt), ist der neue Pfad in HEAD unbekannt
+# - fuer das Aussortieren also "neu", sie wird geloescht und ausgeschlossen -, und der alte Pfad ist durch
+# upstream weg. Ohne Gegenmassnahme fehlte die Karte danach, und die Gegenprobe (Schritt 4) schluege jede
+# Woche fehl (so geschehen ab 2026-12-07: sieben Karten aus upcoming/, umgestellt auf "TargetOnly"/
+# "Bookkeeping"). Darum: hat HEAD eine Datei mit demselben Dateinamen UND demselben Schluessel, die upstream
+# geloescht hat, kommt diese alte Datei an ihrem alten Pfad zurueck - genau wie bei einer nur geaenderten
+# Datei ("bleibt auf unserer bisherigen Fassung"), und der Schluessel verlaesst die Ausschlussliste wieder.
+# Erkannt wird nur am gleichen Dateinamen (upstream verschiebt, benennt nicht um); wer umbenennt UND kaputt
+# macht, faellt weiter laut in der Gegenprobe auf - dann von Hand entscheiden.
 SCHRITT="3b. Bisherige Fassungen wiederherstellen"
 python3 - "$FORGE" "$NEUE_DATEIEN" "$AUSSCHLUSS_KOPIE" "$AUSSCHLUSS" "$BLEIBT" "$LADEFEHLER" <<'PY'
 import os, subprocess, sys
@@ -520,11 +525,50 @@ neu_weg = [p for p in geloescht if p not in alt]
 vor = eintraege(ausschluss_vor)
 nach = eintraege(ausschluss_nach)
 bleibt_zeilen = []
-if alt:
-    schluessel_alt = {p: schluessel_im_index(p) for p in alt}
-    schluessel_neu_weg = {schluessel_im_index(p) for p in neu_weg}
+
+def schluessel_in_head(pfad):
+    praefix = ("Name:" if "/cardsfolder/" in pfad else "Code=" if "/editions/" in pfad else None)
+    if praefix is None:
+        return None
+    try:
+        text = git("show", "HEAD:" + pfad, check=True).stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return next((z[len(praefix):].strip() for z in text.split("\n") if z.startswith(praefix)), None)
+
+# Verschoben und unbaubar (siehe Kommentar oben): eine gefallene "neue" Datei, deren Dateiname in HEAD an
+# einem Pfad lag, den upstream geloescht hat, mit demselben Schluessel. Dann zaehlt der ALTE Pfad wie eine
+# nur geaenderte Datei: er kommt aus HEAD zurueck.
+verschoben = {}   # alter Pfad (in HEAD) -> neuer, gefallener Pfad
+if neu_weg:
+    von_upstream_geloescht = [os.fsdecode(p) for p in git(
+        "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=D", "HEAD", "--",
+        # der Kartenordner, in dem die gefallene Datei liegt (forge-gui/res/cardsfolder usw.), ganz
+        *sorted({"/".join(p.split("/")[:3]) for p in neu_weg}), check=True).stdout.split(b"\0") if p]
+    nach_dateiname = {}
+    for p in von_upstream_geloescht:
+        nach_dateiname.setdefault(os.path.basename(p), []).append(p)
+    for p in neu_weg:
+        k = schluessel_im_index(p)
+        if k is None:
+            continue
+        treffer = [a for a in nach_dateiname.get(os.path.basename(p), [])
+                   if a not in verschoben and schluessel_in_head(a) == k]
+        if len(treffer) == 1:
+            verschoben[treffer[0]] = p
+            print(f"verschoben und unbaubar, alte Fassung bleibt: {k} ({p} -> zurueck nach {treffer[0]})")
+neu_weg = [p for p in neu_weg if p not in verschoben.values()]
+if verschoben:
     git("checkout", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul",
-        input=b"\0".join(os.fsencode(p) for p in alt), check=True)
+        input=b"\0".join(os.fsencode(a) for a in verschoben), check=True)
+
+if alt or verschoben:
+    schluessel_alt = {p: schluessel_im_index(p) for p in alt}
+    schluessel_alt.update({a: schluessel_in_head(a) for a in verschoben})
+    schluessel_neu_weg = {schluessel_im_index(p) for p in neu_weg}
+    if alt:
+        git("checkout", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul",
+            input=b"\0".join(os.fsencode(p) for p in alt), check=True)
     entfernen = set()
     for pfad, k in sorted(schluessel_alt.items()):
         if k is None:

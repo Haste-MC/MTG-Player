@@ -403,6 +403,45 @@ class SyncSkriptTest {
     }
 
     @Test
+    void verschiebtUpstreamEineKarteUndMachtSieDabeiUnbaubarBleibtUnsereAlteAmAltenPfad(@TempDir Path tmp)
+            throws Exception {
+        // Wie im Abgleich ab 2026-12-07: Karten wandern aus upcoming/ in ihren Buchstabenordner und werden dabei
+        // auf einen Effekt-Typ umgestellt, den unsere Forge-Fassung nicht kennt. Der neue Pfad ist in HEAD
+        // unbekannt, der alte durch upstream geloescht - frueher ging die Karte verloren, die Gegenprobe war rot.
+        Wurzel w = baueWurzel(tmp);
+        String altFassung = "Name:Common Goal\nA:SP$ Pump | ValidTgts$ Creature\n";
+        Files.createDirectories(w.karte("upcoming"));
+        Files.writeString(w.karte("upcoming/common_goal.txt"), altFassung);
+        git(w.forge(), "add", "-A");
+        git(w.forge(), "-c", "user.email=t@t", "-c", "user.name=T", "commit", "-q", "-m", "upcoming");
+        upstream(w, "mkdir -p forge-gui/res/cardsfolder/c;"
+                + " git mv forge-gui/res/cardsfolder/upcoming/common_goal.txt forge-gui/res/cardsfolder/c/;"
+                + " sed -i 's/SP\\$ Pump/SP$ TargetOnly/' forge-gui/res/cardsfolder/c/common_goal.txt;"
+                + " echo 'Oracle:neu' >> forge-gui/res/cardsfolder/s/sol_ring.txt");
+        befunde(w, json(3), json(3, problem("Common Goal", "Element TargetOnly not found in ApiType enum")),
+                json(3));
+        aussortieren(w, "rm -f '" + w.karte("c/common_goal.txt") + "'\n"
+                + "printf 'Common Goal\\tElement TargetOnly not found in ApiType enum\\t2026-12-21\\n' >> \"$2\"", 0);
+
+        Lauf lauf = laufVoll(w, "--ausschluss", w.liste().toString(), "upstream-test");
+
+        assertEquals(0, lauf.rc(), lauf.ausgabe());
+        assertEquals(altFassung, Files.readString(w.karte("upcoming/common_goal.txt")),
+                "unsere alte Fassung ist am alten Pfad zurueck");
+        assertFalse(Files.exists(w.karte("c/common_goal.txt")), "upstreams unbaubare Fassung ist weg");
+        assertFalse(Files.readString(w.liste()).contains("Common Goal"),
+                "die Karte laeuft weiter, sie darf nicht ausgeschlossen sein - sonst fiele sie naechste Woche vorab");
+        assertEquals("M\tforge-gui/res/cardsfolder/s/sol_ring.txt\n",
+                gitAusgabe(w.forge(), "diff", "--cached", "--name-status", "HEAD"),
+                "gegenueber HEAD bleibt nur die heile Aenderung");
+        String bericht = Files.readString(w.bericht());
+        assertTrue(bericht.contains("Bleibt auf unserer bisherigen Fassung (1)"), bericht);
+        assertTrue(bericht.contains("`Common Goal`: Element TargetOnly not found in ApiType enum"), bericht);
+        assertTrue(bericht.contains("Nichts neu ausgeschlossen"), bericht);
+        assertFalse(bericht.contains("Karten verschwunden"), bericht);
+    }
+
+    @Test
     void faelltEineWirklichNeueDateiDurchWirdSieGeloeschtUndAusgeschlossen(@TempDir Path tmp) throws Exception {
         Wurzel w = baueWurzel(tmp);
         upstream(w, "echo 'Oracle:neu' >> forge-gui/res/cardsfolder/s/sol_ring.txt;"
